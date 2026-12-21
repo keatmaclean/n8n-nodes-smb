@@ -1,0 +1,55 @@
+{
+  "name": "n8n-nodes-smb",
+  "version": "1.0.0",
+  "description": "n8n community node for SMB/CIFS shares. Wraps smbclient and uses n8n's encrypted credential store.",
+  "license": "MIT",
+  "author": {
+    "name": "keatmaclean",
+    "url": "https://github.com/keatmaclean"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/keatmaclean/n8n-nodes-smb.git"
+  },
+  "homepage": "https://github.com/keatmaclean/n8n-nodes-smb#readme",
+  "bugs": {
+    "url": "https://github.com/keatmaclean/n8n-nodes-smb/issues"
+  },
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "smb",
+    "cifs",
+    "smbclient",
+    "file"
+  ],
+  "files": [
+    "dist/credentials",
+    "dist/nodes"
+  ],
+  "scripts": {
+    "build": "tsc && node scripts/copy-assets.js",
+    "test": "tsc && node scripts/run-tests.js",
+    "prepublishOnly": "npm run build"
+  },
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "credentials": [
+      "dist/credentials/SmbApi.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/Smb/Smb.node.js"
+    ]
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "n8n-workflow": "*",
+    "typescript": "^5.4.0"
+  },
+  "peerDependencies": {
+    "n8n-workflow": "*"
+  }
+}
