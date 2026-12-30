@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 import type {
+	IBinaryData,
 	ICredentialsDecrypted,
 	ICredentialTestFunctions,
 	IDataObject,
@@ -343,6 +344,16 @@ const properties: INodeProperties[] = [
 		description: 'Max number of results to return',
 		displayOptions: { show: { operation: ['list', 'search'], returnAll: [false] } },
 	},
+
+	// -- all operations ---------------------------------------------------------
+	{
+		displayName: 'Include Input Fields',
+		name: 'includeInputFields',
+		type: 'boolean',
+		default: false,
+		description:
+			'Whether to keep the fields and binary data of the incoming item on every output item, with the SMB result added. If an SMB result field has the same name as an input field, the SMB value is used',
+	},
 ];
 
 // ---------------------------------------------------------------------------
@@ -650,9 +661,6 @@ export class Smb implements INodeType {
 	};
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
-		const items = this.getInputData();
-		const operation = this.getNodeParameter('operation', 0) as string;
-
 		let share: SmbShare;
 		let password = '';
 		try {
@@ -662,79 +670,125 @@ export class Smb implements INodeType {
 		} catch (error) {
 			throw new NodeOperationError(this.getNode(), describeError(error, [password]));
 		}
+		return await executeItems(this, share, password);
+	}
+}
 
-		const returnData: INodeExecutionData[] = [];
+/**
+ * Adds the incoming item's fields (and binary data) to an output item. Fields of the SMB result win
+ * when both have the same name. Values are copied, so changing an output item later cannot change
+ * the input item or a sibling output item.
+ */
+export function mergeInput(input: INodeExecutionData, out: INodeExecutionData): INodeExecutionData {
+	const merged: INodeExecutionData = {
+		json: { ...structuredClone(input.json), ...out.json },
+		pairedItem: out.pairedItem,
+	};
+	const binary: Record<string, IBinaryData> = {};
+	for (const source of [input.binary ?? {}, out.binary ?? {}]) {
+		for (const [name, data] of Object.entries(source)) binary[name] = { ...data };
+	}
+	if (Object.keys(binary).length > 0) merged.binary = binary;
+	return merged;
+}
 
-		// List over many items: one smbclient session for all of them instead of one each.
-		// Each smbclient process pays for connect + negotiate + login, which dominates for small directories.
-		if (operation === 'list' && items.length > 1) {
-			const dirs: Array<string[] | null> = [];
-			const errors: Array<string | null> = [];
-			for (let i = 0; i < items.length; i++) {
-				try {
-					const dir = share.resolve(this.getNodeParameter('directoryPath', i, '') as string, {
-						allowEmpty: true,
-						label: 'Directory',
-					});
-					dirs.push(dir);
-					errors.push(null);
-				} catch (error) {
-					dirs.push(null);
-					errors.push(describeError(error, [password]));
-				}
-			}
-			// Items are batched by their `recursive` setting (normally all the same).
-			const results: Array<EntryInfo[] | SmbError | null> = items.map(() => null);
-			for (const recursive of [false, true]) {
-				const idx = items
-					.map((_, i) => i)
-					.filter(
-						(i) => dirs[i] !== null && (this.getNodeParameter('recursive', i, false) as boolean) === recursive,
-					);
-				if (idx.length === 0) continue;
-				let batch: Array<EntryInfo[] | SmbError>;
-				try {
-					batch = await share.listMany(
-						idx.map((i) => dirs[i] as string[]),
-						recursive,
-					);
-				} catch (error) {
-					throw new NodeOperationError(this.getNode(), describeError(error, [password]));
-				}
-				idx.forEach((i, n) => (results[i] = batch[n]));
-			}
-			for (let i = 0; i < items.length; i++) {
-				const r = results[i];
-				const failure = errors[i] ?? (r instanceof SmbError ? describeError(r, [password]) : null);
-				if (failure !== null) {
-					if (this.continueOnFail()) {
-						returnData.push({ json: { error: failure }, pairedItem: { item: i } });
-						continue;
-					}
-					throw new NodeOperationError(this.getNode(), failure, { itemIndex: i });
-				}
-				const entries = applyLimit(
-					this,
-					i,
-					filterByType(r as EntryInfo[], this.getNodeParameter('entryType', i, 'all') as string),
-				);
-				returnData.push(...entries.map((e) => ({ json: entryToJson(share, e), pairedItem: { item: i } })));
-			}
-			return [returnData];
-		}
+/**
+ * Runs the selected operation over every input item. Kept separate from `execute` so it can be
+ * tested with a fake share.
+ */
+export async function executeItems(
+	ctx: IExecuteFunctions,
+	share: SmbShare,
+	password: string,
+): Promise<INodeExecutionData[][]> {
+	const items = ctx.getInputData();
+	const operation = ctx.getNodeParameter('operation', 0) as string;
 
+	/**
+	 * Applies the "Include Input Fields" option of input item `i` to its output items. When the
+	 * operation produced nothing for this item (an empty folder, a search with no match), the incoming
+	 * item is passed on unchanged, so no input item is ever lost.
+	 */
+	const withInput = (i: number, out: INodeExecutionData[]): INodeExecutionData[] => {
+		if (ctx.getNodeParameter('includeInputFields', i, false) !== true) return out;
+		if (out.length === 0) return [mergeInput(items[i], { json: {}, pairedItem: { item: i } })];
+		return out.map((o) => mergeInput(items[i], o));
+	};
+
+	const returnData: INodeExecutionData[] = [];
+
+	// List over many items: one smbclient session for all of them instead of one each.
+	// Each smbclient process pays for connect + negotiate + login, which dominates for small directories.
+	if (operation === 'list' && items.length > 1) {
+		const dirs: Array<string[] | null> = [];
+		const errors: Array<string | null> = [];
 		for (let i = 0; i < items.length; i++) {
 			try {
-				returnData.push(...(await runOperation(this, share, operation, i)));
+				const dir = share.resolve(ctx.getNodeParameter('directoryPath', i, '') as string, {
+					allowEmpty: true,
+					label: 'Directory',
+				});
+				dirs.push(dir);
+				errors.push(null);
 			} catch (error) {
-				const message = describeError(error, [password]);
-				if (this.continueOnFail()) {
-					returnData.push({ json: { error: message }, pairedItem: { item: i } });
+				dirs.push(null);
+				errors.push(describeError(error, [password]));
+			}
+		}
+		// Items are batched by their `recursive` setting (normally all the same).
+		const results: Array<EntryInfo[] | SmbError | null> = items.map(() => null);
+		for (const recursive of [false, true]) {
+			const idx = items
+				.map((_, i) => i)
+				.filter((i) => dirs[i] !== null && (ctx.getNodeParameter('recursive', i, false) as boolean) === recursive);
+			if (idx.length === 0) continue;
+			let batch: Array<EntryInfo[] | SmbError>;
+			try {
+				batch = await share.listMany(
+					idx.map((i) => dirs[i] as string[]),
+					recursive,
+				);
+			} catch (error) {
+				throw new NodeOperationError(ctx.getNode(), describeError(error, [password]));
+			}
+			idx.forEach((i, n) => (results[i] = batch[n]));
+		}
+		for (let i = 0; i < items.length; i++) {
+			const r = results[i];
+			const failure = errors[i] ?? (r instanceof SmbError ? describeError(r, [password]) : null);
+			if (failure !== null) {
+				if (ctx.continueOnFail()) {
+					returnData.push(...withInput(i, [{ json: { error: failure }, pairedItem: { item: i } }]));
 					continue;
 				}
-				throw new NodeOperationError(this.getNode(), message, { itemIndex: i });
+				throw new NodeOperationError(ctx.getNode(), failure, { itemIndex: i });
 			}
+			const entries = applyLimit(
+				ctx,
+				i,
+				filterByType(r as EntryInfo[], ctx.getNodeParameter('entryType', i, 'all') as string),
+			);
+			returnData.push(
+				...withInput(
+					i,
+					entries.map((e) => ({ json: entryToJson(share, e), pairedItem: { item: i } })),
+				),
+			);
 		}
 		return [returnData];
 	}
+
+	for (let i = 0; i < items.length; i++) {
+		try {
+			returnData.push(...withInput(i, await runOperation(ctx, share, operation, i)));
+		} catch (error) {
+			const message = describeError(error, [password]);
+			if (ctx.continueOnFail()) {
+				returnData.push(...withInput(i, [{ json: { error: message }, pairedItem: { item: i } }]));
+				continue;
+			}
+			throw new NodeOperationError(ctx.getNode(), message, { itemIndex: i });
+		}
+	}
+	return [returnData];
 }

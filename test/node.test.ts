@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 
 import type { IExecuteFunctions, INodeExecutionData } from 'n8n-workflow';
 
-import { Smb, describeError, runOperation } from '../nodes/Smb/Smb.node';
+import { Smb, describeError, executeItems, mergeInput, runOperation } from '../nodes/Smb/Smb.node';
 import { SmbPathError } from '../nodes/Smb/pathUtils';
 import { SmbError } from '../nodes/Smb/smbClient';
 import { SmbShare } from '../nodes/Smb/smbShare';
@@ -257,6 +257,188 @@ describe('safety and errors', () => {
 			delete process.env.N8N_SMB_DEBUG;
 		}
 		assert.equal(describeError(new Error('boom hunter2'), ['hunter2']), 'Unexpected error: boom ***');
+	});
+});
+
+/** A context for whole-node runs: several input items, each with its own parameter values. */
+function itemsCtx(
+	inputs: INodeExecutionData[],
+	perItem: Array<Record<string, unknown>>,
+	common: Record<string, unknown>,
+	continueOnFail = false,
+): IExecuteFunctions {
+	const base = mockCtx({}) as unknown as { helpers: unknown };
+	return {
+		helpers: base.helpers,
+		getInputData: () => inputs,
+		getNode: () => ({ name: 'SMB' }),
+		continueOnFail: () => continueOnFail,
+		getNodeParameter: (name: string, i: number, fallback?: unknown) => {
+			const own = perItem[i] ?? {};
+			if (name in own) return own[name];
+			if (name in common) return common[name];
+			if (fallback !== undefined) return fallback;
+			throw new Error(`parameter "${name}" was not provided and has no fallback`);
+		},
+	} as unknown as IExecuteFunctions;
+}
+
+describe('include input fields', () => {
+	const input = (extra: Record<string, unknown>): INodeExecutionData => ({
+		json: { ClientID: 33, ClientName: 'Aetna', ...extra },
+	});
+
+	it('is off by default: only the SMB result is returned', async () => {
+		const { share } = setup();
+		const ctx = itemsCtx([input({ ClientPath: 'docs' })], [{ path: 'docs' }], { operation: 'exists' });
+		const [out] = await executeItems(ctx, share, '');
+		assert.deepEqual(out[0].json, { path: 'docs', exists: true, type: 'directory' });
+	});
+
+	it('keeps the incoming fields and adds the SMB result, for a single-item operation', async () => {
+		const { share } = setup();
+		const ctx = itemsCtx(
+			[input({ ClientPath: 'docs' })],
+			[{ path: 'docs' }],
+			{ operation: 'exists', includeInputFields: true },
+		);
+		const [out] = await executeItems(ctx, share, '');
+		assert.deepEqual(out[0].json, {
+			ClientID: 33,
+			ClientName: 'Aetna',
+			ClientPath: 'docs',
+			path: 'docs',
+			exists: true,
+			type: 'directory',
+		});
+		assert.deepEqual(out[0].pairedItem, { item: 0 });
+	});
+
+	it('works for every operation', async () => {
+		const cases: Array<[string, Record<string, unknown>, string]> = [
+			['list', { directoryPath: 'docs' }, 'name'],
+			['search', { directoryPath: '', pattern: '*.csv', returnAll: true }, 'name'],
+			['exists', { path: 'top.txt' }, 'exists'],
+			['metadata', { path: 'top.txt' }, 'size'],
+			['read', { path: 'top.txt', readAs: 'text' }, 'content'],
+			['write', { path: 'out/w.txt', dataSource: 'text', textContent: 'w' }, 'success'],
+			['create', { path: 'out/newdir', createType: 'directory' }, 'created'],
+			['rename', { path: 'out/w.txt', newName: 'w2.txt' }, 'success'],
+			['move', { sourcePath: 'out/w2.txt', destinationPath: 'out/w3.txt' }, 'success'],
+			['copy', { sourcePath: 'out/w3.txt', destinationPath: 'out/w4.txt' }, 'filesCopied'],
+			['remove', { path: 'out/w4.txt' }, 'removed'],
+		];
+		const { share } = setup();
+		for (const [operation, params, resultField] of cases) {
+			const ctx = itemsCtx([input({ Keep: operation })], [params], { operation, includeInputFields: true });
+			const [out] = await executeItems(ctx, share, '');
+			assert.ok(out.length >= 1, `${operation} returned nothing`);
+			for (const o of out) {
+				assert.equal(o.json.ClientID, 33, `${operation} lost ClientID`);
+				assert.equal(o.json.Keep, operation, `${operation} lost the input field`);
+			}
+			assert.ok(resultField in out[0].json, `${operation} is missing its own result field ${resultField}`);
+		}
+	});
+
+	it('copies the incoming fields onto every result row of a multi-row operation', async () => {
+		const { share } = setup();
+		const ctx = itemsCtx([input({})], [{ directoryPath: 'docs' }], { operation: 'list', includeInputFields: true });
+		const [out] = await executeItems(ctx, share, '');
+		assert.equal(out.length, 3);
+		for (const o of out) {
+			assert.equal(o.json.ClientName, 'Aetna');
+			assert.ok(typeof o.json.name === 'string');
+		}
+	});
+
+	it('batched List over many items keeps each item\'s own fields and order', async () => {
+		const fake = new FakeSmb();
+		for (let n = 1; n <= 5; n++) fake.addFile(`d${n}/f${n}.txt`, String(n));
+		const share = new SmbShare(testCredentials(), fake.runner);
+		const inputs = [1, 2, 3, 4, 5].map((n) => ({ json: { ClientID: n, ClientPath: `d${n}` } }));
+		const perItem = inputs.map((i) => ({ directoryPath: i.json.ClientPath }));
+		const ctx = itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, entryType: 'file', returnAll: true });
+		const [out] = await executeItems(ctx, share, '');
+		assert.equal(fake.sessions.length, 1, 'expected the batched single-session path');
+		assert.deepEqual(out.map((o) => [o.json.ClientID, o.json.name]), [[1, 'f1.txt'], [2, 'f2.txt'], [3, 'f3.txt'], [4, 'f4.txt'], [5, 'f5.txt']]);
+		assert.deepEqual(out.map((o) => o.pairedItem), [0, 1, 2, 3, 4].map((item) => ({ item })));
+	});
+
+	it('does not lose an input item whose folder is empty', async () => {
+		const fake = new FakeSmb();
+		fake.addDir('empty');
+		fake.addFile('full/a.txt', 'a');
+		const share = new SmbShare(testCredentials(), fake.runner);
+		const inputs = [{ json: { id: 'E' } }, { json: { id: 'F' } }];
+		const perItem = [{ directoryPath: 'empty' }, { directoryPath: 'full' }];
+		const on = await executeItems(itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, returnAll: true }), share, '');
+		assert.deepEqual(on[0].map((o) => o.json.id), ['E', 'F']);
+		assert.equal(on[0][0].json.name, undefined);
+		assert.equal(on[0][1].json.name, 'a.txt');
+		// Off: an empty folder produces no output, exactly as before.
+		const off = await executeItems(itemsCtx(inputs, perItem, { operation: 'list', returnAll: true }), share, '');
+		assert.deepEqual(off[0].map((o) => o.json.name), ['a.txt']);
+	});
+
+	it('keeps the incoming fields on an item that failed, when Continue On Fail is on', async () => {
+		const { share } = setup();
+		const inputs = [{ json: { id: 'ok' } }, { json: { id: 'bad' } }];
+		const perItem = [{ directoryPath: 'docs' }, { directoryPath: 'nope' }];
+		const ctx = itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, returnAll: true }, true);
+		const [out] = await executeItems(ctx, share, '');
+		const bad = out.find((o) => o.json.id === 'bad')!;
+		assert.equal(bad.json.error, 'Directory not found');
+		assert.equal(out.filter((o) => o.json.id === 'ok').length, 3);
+		// single-item path too
+		const single = await executeItems(
+			itemsCtx([{ json: { id: 'x' } }], [{ path: 'nope', ignoreMissing: false }], { operation: 'metadata', includeInputFields: true }, true),
+			share,
+			'',
+		);
+		assert.equal(single[0][0].json.id, 'x');
+		assert.match(String(single[0][0].json.error), /not found/i);
+	});
+
+	it('still stops the run on an error when Continue On Fail is off', async () => {
+		const { share } = setup();
+		const ctx = itemsCtx([{ json: { id: 1 } }], [{ path: 'nope' }], { operation: 'metadata', includeInputFields: true });
+		await assert.rejects(executeItems(ctx, share, ''), /not found/i);
+	});
+
+	it('lets the SMB result win when a field name collides', () => {
+		const merged = mergeInput({ json: { path: 'input-path', size: 'input-size', keep: 1 } }, { json: { path: 'smb-path', size: 8 }, pairedItem: { item: 0 } });
+		assert.deepEqual(merged.json, { path: 'smb-path', size: 8, keep: 1 });
+	});
+
+	it('passes binary data through, and lets a read result replace a same-named field', () => {
+		const inBin = { data: { data: 'AAA', mimeType: 'text/plain', fileName: 'in.txt' }, other: { data: 'OOO', mimeType: 'text/plain' } };
+		const outBin = { data: { data: 'BBB', mimeType: 'text/plain', fileName: 'read.txt' } };
+		const merged = mergeInput({ json: {}, binary: inBin }, { json: {}, binary: outBin, pairedItem: { item: 0 } });
+		assert.equal(merged.binary!.data.fileName, 'read.txt');
+		assert.equal(merged.binary!.other.data, 'OOO');
+		assert.deepEqual(Object.keys(merged.binary!).sort(), ['data', 'other']);
+		assert.equal(mergeInput({ json: { a: 1 } }, { json: {}, pairedItem: { item: 0 } }).binary, undefined);
+	});
+
+	it('copies values, so editing an output item cannot change the input or sibling outputs', () => {
+		const inputItem: INodeExecutionData = { json: { nested: { n: 1 }, list: [1, 2] }, binary: { b: { data: 'X', mimeType: 'a/b' } } };
+		const a = mergeInput(inputItem, { json: { x: 1 }, pairedItem: { item: 0 } });
+		const b = mergeInput(inputItem, { json: { x: 2 }, pairedItem: { item: 0 } });
+		(a.json.nested as { n: number }).n = 99;
+		(a.json.list as number[]).push(3);
+		a.binary!.b.data = 'CHANGED';
+		assert.deepEqual(inputItem.json, { nested: { n: 1 }, list: [1, 2] });
+		assert.equal(inputItem.binary!.b.data, 'X');
+		assert.deepEqual(b.json.nested, { n: 1 });
+		assert.equal(b.binary!.b.data, 'X');
+	});
+
+	it('is offered for every operation (no operation-specific display condition)', () => {
+		const p = new Smb().description.properties.find((x) => x.name === 'includeInputFields')!;
+		assert.equal(p.type, 'boolean');
+		assert.equal(p.default, false);
+		assert.equal(p.displayOptions, undefined);
 	});
 });
 

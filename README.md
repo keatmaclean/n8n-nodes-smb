@@ -43,14 +43,56 @@ cd ~/.n8n/nodes
 npm install n8n-nodes-smb
 ```
 
-Then restart n8n. For Docker, add `smbclient` to your image, for example:
+Then restart n8n. For Docker or Kubernetes, `smbclient` must be inside the n8n image. If you
+see "smbclient was not found", it is missing from the image, not from the node.
+
+If your image has `apk` (for example one you build from `node:alpine`), add:
 
 ```dockerfile
-FROM n8nio/n8n
 USER root
 RUN apk add --no-cache samba-client
 USER node
 ```
+
+The current official `n8nio/n8n` image has **no package manager**, so `apk add` fails there.
+Copy `smbclient` in from a normal Alpine stage instead (keep the Alpine version equal to the
+one in your n8n image; check `/etc/os-release`). This was tested on `n8nio/n8n:2.15.1`:
+
+```dockerfile
+FROM alpine:3.22 AS smbclient-builder
+RUN apk info | sort > /before.txt \
+ && apk add --no-cache samba-client \
+ && apk info | sort > /after.txt \
+ && mkdir /staged \
+ && for p in $(comm -13 /before.txt /after.txt); do apk info -qL "$p"; done \
+      | sed 's#^#/#' | grep '^/usr/' | sort -u > /files.txt \
+ && tar -cf - -T /files.txt | tar -xf - -C /staged
+
+FROM n8nio/n8n:2.15.1
+USER root
+RUN --mount=from=smbclient-builder,source=/staged,target=/staged \
+    cd /staged && \
+    for f in $(find usr \( -type f -o -type l \)); do \
+      if [ ! -e "/$f" ] && [ ! -L "/$f" ]; then \
+        mkdir -p "/$(dirname "$f")" && cp -a "$f" "/$f"; \
+      fi; \
+    done
+RUN mkdir -p /etc/samba && : > /etc/samba/smb.conf
+USER node
+```
+
+## Keeping the incoming data
+
+Every operation has an **Include Input Fields** option (off by default). When it is on, each
+output item keeps the fields and binary data of the incoming item, with the SMB result added.
+
+- If an SMB result field has the same name as an input field (for example `path`), the SMB value
+  is used.
+- Operations that return several rows (List, Search) copy the incoming fields onto every row.
+- If an operation returns nothing for an item (an empty folder, a search with no match), the
+  incoming item is still passed on, so no item is lost.
+- With Continue On Fail on, an item that failed keeps its incoming fields and gets an `error` field.
+- For Read, an incoming binary field is kept unless the downloaded file uses the same field name.
 
 ## Credential
 
@@ -129,7 +171,7 @@ not batched.
 ```bash
 npm install
 npm run build      # compiles to dist/ and copies the icon
-npm test           # 114 tests, no network or SMB server needed
+npm test           # 126 tests, no network or SMB server needed
 ```
 
 `n8n-workflow` is both a dev and a peer dependency. Install the version that matches the n8n
