@@ -300,7 +300,7 @@ describe('include input fields', () => {
 		const ctx = itemsCtx(
 			[input({ ClientPath: 'docs' })],
 			[{ path: 'docs' }],
-			{ operation: 'exists', includeInputFields: true },
+			{ operation: 'exists', options: { includeInputFields: true } },
 		);
 		const [out] = await executeItems(ctx, share, '');
 		assert.deepEqual(out[0].json, {
@@ -330,7 +330,7 @@ describe('include input fields', () => {
 		];
 		const { share } = setup();
 		for (const [operation, params, resultField] of cases) {
-			const ctx = itemsCtx([input({ Keep: operation })], [params], { operation, includeInputFields: true });
+			const ctx = itemsCtx([input({ Keep: operation })], [params], { operation, options: { includeInputFields: true } });
 			const [out] = await executeItems(ctx, share, '');
 			assert.ok(out.length >= 1, `${operation} returned nothing`);
 			for (const o of out) {
@@ -343,7 +343,7 @@ describe('include input fields', () => {
 
 	it('copies the incoming fields onto every result row of a multi-row operation', async () => {
 		const { share } = setup();
-		const ctx = itemsCtx([input({})], [{ directoryPath: 'docs' }], { operation: 'list', includeInputFields: true });
+		const ctx = itemsCtx([input({})], [{ directoryPath: 'docs' }], { operation: 'list', options: { includeInputFields: true } });
 		const [out] = await executeItems(ctx, share, '');
 		assert.equal(out.length, 3);
 		for (const o of out) {
@@ -358,7 +358,7 @@ describe('include input fields', () => {
 		const share = new SmbShare(testCredentials(), fake.runner);
 		const inputs = [1, 2, 3, 4, 5].map((n) => ({ json: { ClientID: n, ClientPath: `d${n}` } }));
 		const perItem = inputs.map((i) => ({ directoryPath: i.json.ClientPath }));
-		const ctx = itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, entryType: 'file', returnAll: true });
+		const ctx = itemsCtx(inputs, perItem, { operation: 'list', options: { includeInputFields: true }, entryType: 'file', returnAll: true });
 		const [out] = await executeItems(ctx, share, '');
 		assert.equal(fake.sessions.length, 1, 'expected the batched single-session path');
 		assert.deepEqual(out.map((o) => [o.json.ClientID, o.json.name]), [[1, 'f1.txt'], [2, 'f2.txt'], [3, 'f3.txt'], [4, 'f4.txt'], [5, 'f5.txt']]);
@@ -372,7 +372,7 @@ describe('include input fields', () => {
 		const share = new SmbShare(testCredentials(), fake.runner);
 		const inputs = [{ json: { id: 'E' } }, { json: { id: 'F' } }];
 		const perItem = [{ directoryPath: 'empty' }, { directoryPath: 'full' }];
-		const on = await executeItems(itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, returnAll: true }), share, '');
+		const on = await executeItems(itemsCtx(inputs, perItem, { operation: 'list', options: { includeInputFields: true }, returnAll: true }), share, '');
 		assert.deepEqual(on[0].map((o) => o.json.id), ['E', 'F']);
 		assert.equal(on[0][0].json.name, undefined);
 		assert.equal(on[0][1].json.name, 'a.txt');
@@ -385,14 +385,14 @@ describe('include input fields', () => {
 		const { share } = setup();
 		const inputs = [{ json: { id: 'ok' } }, { json: { id: 'bad' } }];
 		const perItem = [{ directoryPath: 'docs' }, { directoryPath: 'nope' }];
-		const ctx = itemsCtx(inputs, perItem, { operation: 'list', includeInputFields: true, returnAll: true }, true);
+		const ctx = itemsCtx(inputs, perItem, { operation: 'list', options: { includeInputFields: true }, returnAll: true }, true);
 		const [out] = await executeItems(ctx, share, '');
 		const bad = out.find((o) => o.json.id === 'bad')!;
 		assert.equal(bad.json.error, 'Directory not found');
 		assert.equal(out.filter((o) => o.json.id === 'ok').length, 3);
 		// single-item path too
 		const single = await executeItems(
-			itemsCtx([{ json: { id: 'x' } }], [{ path: 'nope', ignoreMissing: false }], { operation: 'metadata', includeInputFields: true }, true),
+			itemsCtx([{ json: { id: 'x' } }], [{ path: 'nope', ignoreMissing: false }], { operation: 'metadata', options: { includeInputFields: true } }, true),
 			share,
 			'',
 		);
@@ -402,7 +402,7 @@ describe('include input fields', () => {
 
 	it('still stops the run on an error when Continue On Fail is off', async () => {
 		const { share } = setup();
-		const ctx = itemsCtx([{ json: { id: 1 } }], [{ path: 'nope' }], { operation: 'metadata', includeInputFields: true });
+		const ctx = itemsCtx([{ json: { id: 1 } }], [{ path: 'nope' }], { operation: 'metadata', options: { includeInputFields: true } });
 		await assert.rejects(executeItems(ctx, share, ''), /not found/i);
 	});
 
@@ -434,11 +434,118 @@ describe('include input fields', () => {
 		assert.equal(b.binary!.b.data, 'X');
 	});
 
-	it('is offered for every operation (no operation-specific display condition)', () => {
-		const p = new Smb().description.properties.find((x) => x.name === 'includeInputFields')!;
+	it('is offered for every operation, inside the Options dropdown and off by default', () => {
+		const opts = new Smb().description.properties.find((x) => x.name === 'options')!;
+		assert.equal(opts.type, 'collection');
+		assert.equal(opts.displayOptions, undefined, 'must be shown for every operation');
+		assert.deepEqual(opts.default, {});
+		const p = (opts.options as Array<{ name: string; type: string; default: unknown }>).find((x) => x.name === 'includeInputFields')!;
 		assert.equal(p.type, 'boolean');
 		assert.equal(p.default, false);
-		assert.equal(p.displayOptions, undefined);
+		// no loose top-level switch is left behind
+		assert.equal(new Smb().description.properties.find((x) => x.name === 'includeInputFields'), undefined);
+	});
+
+	it('leaves everything off when the Options collection is empty or missing', async () => {
+		const { share } = setup();
+		for (const options of [{}, undefined]) {
+			const common: Record<string, unknown> = { operation: 'exists' };
+			if (options !== undefined) common.options = options;
+			const [out] = await executeItems(itemsCtx([{ json: { keep: 1 } }], [{ path: 'docs' }], common), share, '');
+			assert.deepEqual(out[0].json, { path: 'docs', exists: true, type: 'directory' });
+		}
+	});
+});
+
+describe('leading slash on output paths', () => {
+	const slash = { options: { includeLeadingSlash: true } };
+
+	it('is off by default: paths have no leading slash, exactly as before', async () => {
+		const { run } = setup();
+		const items = await run('list', { directoryPath: 'docs' });
+		assert.ok(items.every((i) => !String(i.json.path).startsWith('/')));
+		assert.equal(items[0].json.parentPath, 'docs');
+		assert.equal((await run('exists', { path: 'docs' }))[0].json.path, 'docs');
+	});
+
+	it('adds the slash to list and search results, including parentPath', async () => {
+		const { run } = setup();
+		const list = await run('list', { directoryPath: 'docs', ...slash });
+		assert.deepEqual(names(list), ['/docs/notes.TXT', '/docs/report.csv', '/docs/sub']);
+		assert.ok(list.every((i) => i.json.parentPath === '/docs'));
+		const search = await run('search', { directoryPath: '', pattern: '*.csv', returnAll: true, ...slash });
+		assert.deepEqual(names(search), ['/docs/report.csv', '/docs/sub/deep/data.csv']);
+	});
+
+	it('shows items at the top level with a parent of "/"', async () => {
+		const { run } = setup();
+		const top = (await run('list', { directoryPath: '', entryType: 'file', ...slash }))[0];
+		assert.equal(top.json.path, '/top.txt');
+		assert.equal(top.json.parentPath, '/');
+		const off = (await run('list', { directoryPath: '', entryType: 'file' }))[0];
+		assert.equal(off.json.parentPath, '');
+	});
+
+	it('does not double the slash when the path or the base path already has one', async () => {
+		const { fake, run } = setup(['base']);
+		fake.addFile('base/x/y.txt', '1');
+		assert.equal((await run('list', { directoryPath: '/x/', ...slash }))[0].json.path, '/x/y.txt');
+		assert.equal((await run('exists', { path: '//x//y.txt//', ...slash }))[0].json.path, '/x/y.txt');
+	});
+
+	it('applies to every operation that reports a path', async () => {
+		const { run } = setup();
+		assert.equal((await run('exists', { path: 'top.txt', ...slash }))[0].json.path, '/top.txt');
+		assert.equal((await run('metadata', { path: 'top.txt', ...slash }))[0].json.path, '/top.txt');
+		assert.equal((await run('read', { path: 'top.txt', readAs: 'text', ...slash }))[0].json.path, '/top.txt');
+		assert.equal((await run('write', { path: 'out/w.txt', dataSource: 'text', textContent: 'w', ...slash }))[0].json.path, '/out/w.txt');
+		assert.equal((await run('create', { path: 'out/d', createType: 'directory', ...slash }))[0].json.path, '/out/d');
+		assert.equal((await run('create', { path: 'out/f.txt', createType: 'file', dataSource: 'text', textContent: '', ...slash }))[0].json.path, '/out/f.txt');
+		const ren = (await run('rename', { path: 'out/w.txt', newName: 'w2.txt', ...slash }))[0].json;
+		assert.deepEqual([ren.source, ren.destination], ['/out/w.txt', '/out/w2.txt']);
+		const mv = (await run('move', { sourcePath: 'out/w2.txt', destinationPath: 'out/w3.txt', ...slash }))[0].json;
+		assert.deepEqual([mv.source, mv.destination], ['/out/w2.txt', '/out/w3.txt']);
+		const cp = (await run('copy', { sourcePath: 'out/w3.txt', destinationPath: 'out/w4.txt', ...slash }))[0].json;
+		assert.deepEqual([cp.source, cp.destination], ['/out/w3.txt', '/out/w4.txt']);
+		assert.equal((await run('remove', { path: 'out/w4.txt', ...slash }))[0].json.path, '/out/w4.txt');
+	});
+
+	it('only changes how paths are shown, never which path is used', async () => {
+		const { fake, run } = setup();
+		await run('write', { path: 'out/same.txt', dataSource: 'text', textContent: 'v', ...slash });
+		assert.equal(fake.read('out/same.txt'), 'v');
+		// The fake ignores leading slashes when looking paths up, so check what was actually sent.
+		const sent = fake.sessions.flat().filter((c) => c.startsWith('put '));
+		assert.ok(sent.length > 0);
+		for (const c of sent) assert.ok(c.endsWith('"out\\same.txt"'), c);
+	});
+
+	it('is also applied by the batched list over many items', async () => {
+		const fake = new FakeSmb();
+		for (let n = 1; n <= 3; n++) fake.addFile(`d${n}/f${n}.txt`, String(n));
+		const share = new SmbShare(testCredentials(), fake.runner);
+		const inputs = [1, 2, 3].map((n) => ({ json: { n } }));
+		const per = inputs.map((x) => ({ directoryPath: `d${x.json.n}` }));
+		const [on] = await executeItems(itemsCtx(inputs, per, { operation: 'list', returnAll: true, ...slash }), share, '');
+		assert.equal(fake.sessions.length, 1, 'expected the batched path');
+		assert.deepEqual(on.map((o) => o.json.path), ['/d1/f1.txt', '/d2/f2.txt', '/d3/f3.txt']);
+		const [off] = await executeItems(itemsCtx(inputs, per, { operation: 'list', returnAll: true }), share, '');
+		assert.deepEqual(off.map((o) => o.json.path), ['d1/f1.txt', 'd2/f2.txt', 'd3/f3.txt']);
+	});
+
+	it('works together with Include Input Fields', async () => {
+		const { share } = setup();
+		const ctx = itemsCtx([{ json: { ClientID: 33, path: 'input-path' } }], [{ path: 'docs' }], { operation: 'exists', options: { includeInputFields: true, includeLeadingSlash: true } });
+		const [out] = await executeItems(ctx, share, '');
+		assert.deepEqual(out[0].json, { ClientID: 33, path: '/docs', exists: true, type: 'directory' });
+	});
+
+	it('is offered inside the Options dropdown and off by default', () => {
+		const opts = new Smb().description.properties.find((x) => x.name === 'options')!;
+		const p = (opts.options as Array<{ name: string; type: string; default: unknown }>).find((x) => x.name === 'includeLeadingSlash')!;
+		assert.equal(p.type, 'boolean');
+		assert.equal(p.default, false);
+		assert.equal(new Smb().description.properties.find((x) => x.name === 'includeLeadingSlash'), undefined);
 	});
 });
 

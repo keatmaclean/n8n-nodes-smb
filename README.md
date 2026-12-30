@@ -81,10 +81,15 @@ RUN mkdir -p /etc/samba && : > /etc/samba/smb.conf
 USER node
 ```
 
-## Keeping the incoming data
+## Options
 
-Every operation has an **Include Input Fields** option (off by default). When it is on, each
-output item keeps the fields and binary data of the incoming item, with the SMB result added.
+Click **Add option** under **Options** at the bottom of the node to turn on either of these. Both
+are off by default and apply to every operation.
+
+### Include Input Fields
+
+When it is on, each output item keeps the fields and binary data of the incoming item, with the
+SMB result added.
 
 - If an SMB result field has the same name as an input field (for example `path`), the SMB value
   is used.
@@ -93,6 +98,14 @@ output item keeps the fields and binary data of the incoming item, with the SMB 
   incoming item is still passed on, so no item is lost.
 - With Continue On Fail on, an item that failed keeps its incoming fields and gets an `error` field.
 - For Read, an incoming binary field is kept unless the downloaded file uses the same field name.
+
+### Leading Slash on Output Paths
+
+When it is on, paths in the output start with `/`, for example `/reports/a.csv` instead of
+`reports/a.csv`, and
+the top level of the credential's base path is shown as `/`. It applies to `path`, `parentPath`,
+`source` and `destination`. It only changes how results are shown; paths you type in are accepted
+with or without a leading slash either way.
 
 ## Credential
 
@@ -171,7 +184,7 @@ not batched.
 ```bash
 npm install
 npm run build      # compiles to dist/ and copies the icon
-npm test           # 126 tests, no network or SMB server needed
+npm test           # 136 tests, no network or SMB server needed
 ```
 
 `n8n-workflow` is both a dev and a peer dependency. Install the version that matches the n8n

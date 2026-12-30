@@ -347,24 +347,61 @@ const properties: INodeProperties[] = [
 
 	// -- all operations ---------------------------------------------------------
 	{
-		displayName: 'Include Input Fields',
-		name: 'includeInputFields',
-		type: 'boolean',
-		default: false,
-		description:
-			'Whether to keep the fields and binary data of the incoming item on every output item, with the SMB result added. If an SMB result field has the same name as an input field, the SMB value is used',
+		displayName: 'Options',
+		name: 'options',
+		type: 'collection',
+		placeholder: 'Add option',
+		default: {},
+		options: [
+			{
+				displayName: 'Include Input Fields',
+				name: 'includeInputFields',
+				type: 'boolean',
+				default: false,
+				description:
+					'Whether to keep the fields and binary data of the incoming item on every output item, with the SMB result added. If an SMB result field has the same name as an input field, the SMB value is used',
+			},
+			{
+				displayName: 'Leading Slash on Output Paths',
+				name: 'includeLeadingSlash',
+				type: 'boolean',
+				default: false,
+				description:
+					'Whether paths in the output start with "/", for example "/reports/a.csv" instead of "reports/a.csv". This only changes how results are shown, not which path is used',
+			},
+		],
 	},
 ];
+
+/** The settings in the node's "Options" collection. Anything not added to the collection is off. */
+interface SmbOptions {
+	includeInputFields: boolean;
+	includeLeadingSlash: boolean;
+}
+
+function readOptions(ctx: IExecuteFunctions, i: number): SmbOptions {
+	const raw = (ctx.getNodeParameter('options', i, {}) ?? {}) as Partial<SmbOptions>;
+	return { includeInputFields: raw.includeInputFields === true, includeLeadingSlash: raw.includeLeadingSlash === true };
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function entryToJson(share: SmbShare, e: EntryInfo): IDataObject {
+/**
+ * Formats a path for the node's output. With the leading-slash option on, every path starts with
+ * "/" and the root of the base path is "/".
+ */
+function outputPath(share: SmbShare, leadingSlash: boolean, segments: readonly string[]): string {
+	const shown = share.display(segments);
+	return leadingSlash ? `/${shown}` : shown;
+}
+
+function entryToJson(share: SmbShare, e: EntryInfo, leadingSlash = false): IDataObject {
 	return {
 		name: e.name,
-		path: share.display(e.path),
-		parentPath: share.display(e.path.slice(0, -1)),
+		path: outputPath(share, leadingSlash, e.path),
+		parentPath: outputPath(share, leadingSlash, e.path.slice(0, -1)),
 		type: e.isDirectory ? 'directory' : 'file',
 		isDirectory: e.isDirectory,
 		size: e.size,
@@ -439,6 +476,8 @@ export async function runOperation(
 	const str = (name: string, fallback = ''): string => ctx.getNodeParameter(name, i, fallback) as string;
 	const bool = (name: string, fallback = false): boolean => ctx.getNodeParameter(name, i, fallback) as boolean;
 	const num = (name: string, fallback = 0): number => ctx.getNodeParameter(name, i, fallback) as number;
+	const slash = readOptions(ctx, i).includeLeadingSlash;
+	const shown = (segments: readonly string[]): string => outputPath(share, slash, segments);
 
 	switch (operation) {
 		case 'list': {
@@ -448,7 +487,7 @@ export async function runOperation(
 				i,
 				filterByType(await share.list(dir, bool('recursive', false)), str('entryType', 'all')),
 			);
-			return entries.map((e) => ({ json: entryToJson(share, e), pairedItem: paired }));
+			return entries.map((e) => ({ json: entryToJson(share, e, slash), pairedItem: paired }));
 		}
 
 		case 'search': {
@@ -471,7 +510,7 @@ export async function runOperation(
 				regex.test(matchOnPath ? e.path.slice(dir.length).join('/') : e.name),
 			);
 			const entries = applyLimit(ctx, i, filterByType(matches, str('entryType', 'all')));
-			return entries.map((e) => ({ json: entryToJson(share, e), pairedItem: paired }));
+			return entries.map((e) => ({ json: entryToJson(share, e, slash), pairedItem: paired }));
 		}
 
 		case 'exists': {
@@ -480,7 +519,7 @@ export async function runOperation(
 			return [
 				{
 					json: {
-						path: share.display(path),
+						path: shown(path),
 						exists: entry !== null,
 						type: entry ? (entry.isDirectory ? 'directory' : 'file') : null,
 					},
@@ -493,7 +532,7 @@ export async function runOperation(
 			const path = share.resolve(str('path'));
 			const entry = await share.stat(path);
 			if (!entry) throw new SmbError('File or directory not found', 'NOT_FOUND');
-			const json = entryToJson(share, entry);
+			const json = entryToJson(share, entry, slash);
 			if (bool('extendedInfo', false)) json.extended = await share.allInfo(path);
 			return [{ json, pairedItem: paired }];
 		}
@@ -502,7 +541,7 @@ export async function runOperation(
 			const path = share.resolve(str('path'));
 			const maxBytes = Math.round(num('maxFileSizeMb', 100) * 1024 * 1024);
 			return await share.withDownloadedFile(path, maxBytes, async (local, entry) => {
-				const json = entryToJson(share, entry);
+				const json = entryToJson(share, entry, slash);
 				if (str('readAs', 'binary') === 'text') {
 					json.content = await readFile(local, 'utf8');
 					return [{ json, pairedItem: paired }];
@@ -521,7 +560,7 @@ export async function runOperation(
 			});
 			return [
 				{
-					json: { path: share.display(path), size: buffer.length, success: true },
+					json: { path: shown(path), size: buffer.length, success: true },
 					pairedItem: paired,
 				},
 			];
@@ -531,7 +570,7 @@ export async function runOperation(
 			const path = share.resolve(str('path'));
 			if (str('createType', 'directory') === 'directory') {
 				const created = await share.createDirectory(path);
-				return [{ json: { path: share.display(path), type: 'directory', created }, pairedItem: paired }];
+				return [{ json: { path: shown(path), type: 'directory', created }, pairedItem: paired }];
 			}
 			const buffer = await readContent(ctx, i);
 			await uploadBuffer(share, buffer, path, {
@@ -540,7 +579,7 @@ export async function runOperation(
 			});
 			return [
 				{
-					json: { path: share.display(path), type: 'file', created: true, size: buffer.length },
+					json: { path: shown(path), type: 'file', created: true, size: buffer.length },
 					pairedItem: paired,
 				},
 			];
@@ -554,7 +593,7 @@ export async function runOperation(
 			});
 			return [
 				{
-					json: { path: share.display(path), removed: result.removed, type: result.type },
+					json: { path: shown(path), removed: result.removed, type: result.type },
 					pairedItem: paired,
 				},
 			];
@@ -582,8 +621,8 @@ export async function runOperation(
 			return [
 				{
 					json: {
-						source: share.display(src),
-						destination: share.display(dst),
+						source: shown(src),
+						destination: shown(dst),
 						type: result.type,
 						success: true,
 					},
@@ -603,8 +642,8 @@ export async function runOperation(
 			return [
 				{
 					json: {
-						source: share.display(src),
-						destination: share.display(dst),
+						source: shown(src),
+						destination: shown(dst),
 						type: result.type,
 						filesCopied: result.filesCopied,
 						success: true,
@@ -710,7 +749,7 @@ export async function executeItems(
 	 * item is passed on unchanged, so no input item is ever lost.
 	 */
 	const withInput = (i: number, out: INodeExecutionData[]): INodeExecutionData[] => {
-		if (ctx.getNodeParameter('includeInputFields', i, false) !== true) return out;
+		if (!readOptions(ctx, i).includeInputFields) return out;
 		if (out.length === 0) return [mergeInput(items[i], { json: {}, pairedItem: { item: i } })];
 		return out.map((o) => mergeInput(items[i], o));
 	};
@@ -768,10 +807,11 @@ export async function executeItems(
 				i,
 				filterByType(r as EntryInfo[], ctx.getNodeParameter('entryType', i, 'all') as string),
 			);
+			const slash = readOptions(ctx, i).includeLeadingSlash;
 			returnData.push(
 				...withInput(
 					i,
-					entries.map((e) => ({ json: entryToJson(share, e), pairedItem: { item: i } })),
+					entries.map((e) => ({ json: entryToJson(share, e, slash), pairedItem: { item: i } })),
 				),
 			);
 		}
