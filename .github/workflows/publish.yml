@@ -29,6 +29,13 @@ jobs:
       - name: Build and test
         run: npm test
 
+      # Trusted publishing needs npm 11.5.1+; the copy bundled with Node can be older.
+      - name: Update npm
+        run: |
+          npm install -g npm@latest
+          npm --version
+
       # No token anywhere: npm trusts this workflow because of the Trusted Publisher setting.
+      # --provenance is what makes npm use the OIDC identity on the first publish.
       - name: Publish
-        run: npm publish --access public
+        run: npm publish --access public --provenance
